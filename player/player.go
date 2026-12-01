@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/gopxl/beep/v2"
+
+	"github.com/bjarneo/cliamp/applog"
 )
 
 // Quality holds configurable audio output parameters.
@@ -52,6 +54,8 @@ type Player struct {
 	gapless         *gaplessStreamer
 	current         *trackPipeline // active track's resources
 	nextPipeline    *trackPipeline // preloaded track's resources
+	sink            sink           // audio output; nil means the package-level speaker (tests)
+	bitperfect      bool           // the sink follows each track's native sample rate
 	started         bool           // true after first speaker.Play()
 	suspendMu       sync.Mutex     // guards suspended, dropQueued and speaker suspend/resume/drop calls
 	suspended       bool           // true when speaker.Suspend() has been called
@@ -112,21 +116,57 @@ func tapRingFrames(speakerFrames int) int {
 	return max(4096, speakerFrames+maxAnalysisWindow)
 }
 
+// newOutputSink opens the audio output that q selects. Bit-perfect output
+// needs the ALSA sink; when that cannot open, the reason is logged and the
+// player plays through the standard sink instead of failing to start.
+func newOutputSink(q Quality) (sk sink, bitPerfect bool, err error) {
+	if q.BitPerfect {
+		s, berr := newBitPerfectSink(q.BitPerfectDevice, q.SampleRate, q.BufferMs, channelLayout{})
+		if berr == nil {
+			return s, true, nil
+		}
+		applog.Error("bit-perfect output unavailable, using the standard output: %v", berr)
+	}
+	b, err := newBeepSink(q.SampleRate, q.BufferMs)
+	if err != nil {
+		return nil, false, err
+	}
+	return b, false, nil
+}
+
+// beepOut is the sink a Player uses when none was set: cliamp's package-level
+// speaker. Tests that build a bare Player rely on it.
+var beepOut = &beepSink{}
+
+// out returns the audio output of the player.
+func (p *Player) out() sink {
+	if p.sink != nil {
+		return p.sink
+	}
+	return beepOut
+}
+
 // New creates a Player and initializes the speaker with the given quality settings.
 func New(q Quality) (*Player, error) {
 	if q.SampleRate <= 0 || q.BufferMs <= 0 || q.ResampleQuality <= 0 {
 		return nil, fmt.Errorf("invalid quality settings: SampleRate=%d, BufferMs=%d, ResampleQuality=%d",
 			q.SampleRate, q.BufferMs, q.ResampleQuality)
 	}
+	sk, bitPerfect, err := newOutputSink(q)
+	if err != nil {
+		return nil, err
+	}
 	sr := beep.SampleRate(q.SampleRate)
-	if err := speaker.Init(sr, sr.N(time.Duration(q.BufferMs)*time.Millisecond)); err != nil {
-		return nil, fmt.Errorf("speaker init: %w", err)
+	if r := sk.SampleRate(); r > 0 {
+		sr = beep.SampleRate(r)
 	}
 	bitDepth := q.BitDepth
 	if bitDepth != 32 {
 		bitDepth = 16
 	}
 	p := &Player{
+		sink:                sk,
+		bitperfect:          bitPerfect,
 		sr:                  sr,
 		resampleQuality:     q.ResampleQuality,
 		bitDepth:            bitDepth,
@@ -144,7 +184,7 @@ func New(q Quality) (*Player, error) {
 	// so speaker.Init above returns nil even when every candidate device
 	// failed. Without this check playback silently no-ops while the UI and
 	// `cliamp status` keep reporting "playing".
-	if err := speaker.Suspend(); err != nil {
+	if err := p.out().Suspend(); err != nil {
 		return nil, fmt.Errorf("audio output unavailable: %w%s", err, audioOutputHint())
 	}
 	p.suspended = true
@@ -265,7 +305,7 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		// call before we swap the source and unpause. The ctrl.Paused write
 		// must happen under the speaker lock because the audio thread reads it
 		// on every Stream() call.
-		speaker.Lock()
+		p.out().Lock()
 		p.gapless.Replace(tp.stream)
 		p.gaplessAdvance.Store(false)
 		p.ctrl.Paused = false
@@ -277,11 +317,11 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		p.playing.Store(true)
 		p.paused.Store(false)
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 	} else {
 		// TogglePause and Stop read p.ctrl under the speaker lock, so the
 		// first start writes it under that lock too.
-		speaker.Lock()
+		p.out().Lock()
 		p.mu.Lock()
 		p.gapless.Replace(tp.stream)
 		p.gaplessAdvance.Store(false)
@@ -304,9 +344,9 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		p.playing.Store(true)
 		p.paused.Store(false)
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 		// speaker.Play takes the speaker lock itself.
-		speaker.Play(ctrl)
+		p.out().Play(ctrl)
 	}
 	p.lifecycleMu.Unlock()
 	// Start API-based now-playing polling for streams without ICY metadata
@@ -341,11 +381,11 @@ func (p *Player) PreloadForGeneration(path string, knownDuration time.Duration, 
 func (p *Player) preloadPipelineForGeneration(tp *trackPipeline, generation uint64) error {
 	// Lock speaker to atomically swap the gapless next stream, ensuring no
 	// in-flight transition reads from the old pipeline we're about to close.
-	speaker.Lock()
+	p.out().Lock()
 	p.mu.Lock()
 	if generation != 0 && p.preloadGen.Load() != generation {
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 		go tp.close()
 		return nil
 	}
@@ -355,7 +395,7 @@ func (p *Player) preloadPipelineForGeneration(tp *trackPipeline, generation uint
 	// respect to the asynchronous transition callback.
 	tp.gaplessToken = p.gapless.SetNext(tp.stream)
 	p.mu.Unlock()
-	speaker.Unlock()
+	p.out().Unlock()
 
 	if old != nil {
 		old.close()
@@ -370,9 +410,9 @@ func (p *Player) preloadPipelineForGeneration(tp *trackPipeline, generation uint
 // a close can wait for an ffmpeg or yt-dlp process to exit.
 func (p *Player) ClearPreload() {
 	p.preloadGen.Add(1)
-	speaker.Lock()
+	p.out().Lock()
 	p.gapless.SetNext(nil)
-	speaker.Unlock()
+	p.out().Unlock()
 
 	p.mu.Lock()
 	old := p.nextPipeline
@@ -393,11 +433,11 @@ func (p *Player) GaplessAdvanced() bool {
 // When pausing, the speaker is suspended to save CPU. It keeps the samples
 // that it queued, so a resume continues the track from where it paused.
 func (p *Player) TogglePause() {
-	speaker.Lock()
+	p.out().Lock()
 	if p.ctrl != nil {
 		p.ctrl.Paused = !p.ctrl.Paused
 		paused := p.ctrl.Paused
-		speaker.Unlock()
+		p.out().Unlock()
 		p.paused.Store(paused)
 		if paused {
 			p.suspendSpeaker(false)
@@ -405,7 +445,7 @@ func (p *Player) TogglePause() {
 			p.resumeSpeaker(false)
 		}
 	} else {
-		speaker.Unlock()
+		p.out().Unlock()
 	}
 }
 
@@ -432,7 +472,7 @@ func (p *Player) Stop() {
 	// Lock speaker to ensure the goroutine finishes any in-progress Stream()
 	// call, then clear the source and pause. After unlock, the speaker will
 	// only see silence from the gapless streamer (paused ctrl).
-	speaker.Lock()
+	p.out().Lock()
 	p.gapless.Clear()
 	p.gaplessAdvance.Store(false)
 	if p.ctrl != nil {
@@ -446,7 +486,7 @@ func (p *Player) Stop() {
 	p.playing.Store(false)
 	p.paused.Store(false)
 	p.mu.Unlock()
-	speaker.Unlock()
+	p.out().Unlock()
 	p.lifecycleMu.Unlock()
 
 	// Now safe to close decoder resources: speaker cannot be reading them.
@@ -491,18 +531,18 @@ func (p *Player) Seek(d time.Duration) error {
 	}
 
 	p.lifecycleMu.Lock()
-	speaker.Lock()
+	p.out().Lock()
 	p.mu.Lock()
 	if p.current != cur {
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 		p.lifecycleMu.Unlock()
 		return nil
 	}
 	p.mu.Unlock()
 	newSample := relativeSeekSample(cur, d)
 	if err := cur.decoder.Seek(newSample); err != nil {
-		speaker.Unlock()
+		p.out().Unlock()
 		p.lifecycleMu.Unlock()
 		return err
 	}
@@ -514,7 +554,7 @@ func (p *Player) Seek(d time.Duration) error {
 	old := p.nextPipeline
 	p.nextPipeline = nil
 	p.mu.Unlock()
-	speaker.Unlock()
+	p.out().Unlock()
 	p.lifecycleMu.Unlock()
 	if old != nil {
 		// Seek runs on the UI goroutine, and a close can wait for an ffmpeg
@@ -556,12 +596,12 @@ func (p *Player) commitPreparedSeek(cur *trackPipeline, seeker preparedFFmpegSee
 	p.gapless.SetNext(nil)
 	seeker.interrupt()
 
-	speaker.Lock()
+	p.out().Lock()
 	p.mu.Lock()
 	current = p.current == cur && seeker.seekMatches(prepared)
 	if !current {
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 		p.lifecycleMu.Unlock()
 		_ = prepared.close()
 		return nil
@@ -573,7 +613,7 @@ func (p *Player) commitPreparedSeek(cur *trackPipeline, seeker preparedFFmpegSee
 	p.mu.Unlock()
 	p.gapless.Replace(cur.stream)
 	p.gaplessAdvance.Store(false)
-	speaker.Unlock()
+	p.out().Unlock()
 	p.lifecycleMu.Unlock()
 
 	_ = oldPipe.stop()
@@ -642,8 +682,8 @@ func (p *Player) SeekYTDL(d time.Duration) error {
 // another track or a newer seek replaced cur after the snapshot. It checks
 // under the same locks that commitYTDLSeek uses.
 func (p *Player) muteYTDLSeekSource(cur *trackPipeline, gen int64) (time.Duration, bool) {
-	speaker.Lock()
-	defer speaker.Unlock()
+	p.out().Lock()
+	defer p.out().Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.current != cur || p.seekGen.Load() != gen {
@@ -661,11 +701,11 @@ func (p *Player) muteYTDLSeekSource(cur *trackPipeline, gen int64) (time.Duratio
 // to the active track. It must validate under the same locks used for the swap
 // because playback can change while yt-dlp is starting.
 func (p *Player) commitYTDLSeek(cur, replacement *trackPipeline, gen int64) bool {
-	speaker.Lock()
+	p.out().Lock()
 	p.mu.Lock()
 	if p.seekGen.Load() != gen || p.current != cur {
 		p.mu.Unlock()
-		speaker.Unlock()
+		p.out().Unlock()
 		return false
 	}
 	p.gapless.Replace(replacement.stream)
@@ -676,7 +716,7 @@ func (p *Player) commitYTDLSeek(cur, replacement *trackPipeline, gen int64) bool
 	p.current = replacement
 	p.nextPipeline = nil
 	p.mu.Unlock()
-	speaker.Unlock()
+	p.out().Unlock()
 	// Clean up old pipelines async to avoid blocking on process wait.
 	go closePipelines(old, oldNext)
 	return true
@@ -689,7 +729,7 @@ func (p *Player) restoreYTDLSeekSource(cur *trackPipeline, gen int64) {
 	if cur == nil || p.seekGen.Load() != gen {
 		return
 	}
-	speaker.Lock()
+	p.out().Lock()
 	p.mu.Lock()
 	stillCurrent := p.current == cur && p.seekGen.Load() == gen
 	if stillCurrent {
@@ -697,7 +737,7 @@ func (p *Player) restoreYTDLSeekSource(cur *trackPipeline, gen int64) {
 		p.gaplessAdvance.Store(false)
 	}
 	p.mu.Unlock()
-	speaker.Unlock()
+	p.out().Unlock()
 }
 
 // IsYTDLSeek reports whether the current track uses yt-dlp seek-by-restart.
@@ -711,8 +751,8 @@ func (p *Player) IsYTDLSeek() bool {
 // Position returns the current playback position.
 // streamOffset is added for yt-dlp streams restarted at a time offset.
 func (p *Player) Position() time.Duration {
-	speaker.Lock()
-	defer speaker.Unlock()
+	p.out().Lock()
+	defer p.out().Unlock()
 	pos, _ := p.positionAndDurationLocked()
 	return pos
 }
@@ -722,8 +762,8 @@ func (p *Player) Position() time.Duration {
 // For HTTP streams where the decoder reports Len()==0, the metadata hint
 // stored at pipeline build time (knownDuration) is returned instead.
 func (p *Player) Duration() time.Duration {
-	speaker.Lock()
-	defer speaker.Unlock()
+	p.out().Lock()
+	defer p.out().Unlock()
 	_, dur := p.positionAndDurationLocked()
 	return dur
 }
@@ -731,8 +771,8 @@ func (p *Player) Duration() time.Duration {
 // PositionAndDuration returns both position and duration under a single
 // speaker lock, avoiding two separate lock acquisitions per tick.
 func (p *Player) PositionAndDuration() (time.Duration, time.Duration) {
-	speaker.Lock()
-	defer speaker.Unlock()
+	p.out().Lock()
+	defer p.out().Unlock()
 	return p.positionAndDurationLocked()
 }
 
@@ -1106,7 +1146,7 @@ func (p *Player) suspendSpeaker(drop bool) {
 		p.dropQueued = p.dropQueued || drop
 		return
 	}
-	if err := speaker.Suspend(); err != nil {
+	if err := p.out().Suspend(); err != nil {
 		// Non-fatal: the ALSA driver may return an error if the context
 		// has already hit a terminal error. Continue without tracking
 		// the suspended state so we don't try to resume a dead context.
@@ -1129,10 +1169,10 @@ func (p *Player) resumeSpeaker(drop bool) {
 		return
 	}
 	if drop || p.dropQueued {
-		speaker.Drop()
+		p.out().Drop()
 		p.dropQueued = false
 	}
-	if err := speaker.Resume(); err != nil {
+	if err := p.out().Resume(); err != nil {
 		return
 	}
 	p.suspended = false
@@ -1141,5 +1181,5 @@ func (p *Player) resumeSpeaker(drop bool) {
 // Close fully stops the speaker and cleans up all resources.
 func (p *Player) Close() {
 	p.Stop()
-	speaker.Clear()
+	p.out().Clear()
 }
