@@ -138,8 +138,9 @@ func TestFitPipelineRateFollowsTheTrack(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tp.close()
-	if changed := p.fitPipelineRate(tp); !changed {
-		t.Fatal("fitPipelineRate did not report the device retune")
+	rebuild, err := p.fitPipelineRate(tp)
+	if err != nil || !rebuild {
+		t.Fatalf("fitPipelineRate = %v, %v; want the chain to be rebuilt after a retune", rebuild, err)
 	}
 	if p.sr != 96000 || f.SampleRate() != 96000 {
 		t.Fatalf("device at %d / player at %d, want 96000", f.SampleRate(), p.sr)
@@ -159,8 +160,11 @@ func TestFitPipelineRateResamplesWhenRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tp.close()
-	if changed := p.fitPipelineRate(tp); changed {
-		t.Fatal("a refused rate must not report a retune")
+	// The root streamer was cleared before the attempt, so the chain must be
+	// installed again even though the rate did not change.
+	rebuild, err := p.fitPipelineRate(tp)
+	if err != nil || !rebuild {
+		t.Fatalf("fitPipelineRate = %v, %v; want the chain reinstalled and no error", rebuild, err)
 	}
 	if p.sr != 44100 {
 		t.Fatalf("p.sr = %d after a refusal, want 44100", p.sr)

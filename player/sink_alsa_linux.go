@@ -155,6 +155,20 @@ func newBitPerfectSink(device string, rate, bufferMs int, channels channelLayout
 	return s, nil
 }
 
+// detachedBitPerfectSink returns an ALSA sink with no device open, for a DAC
+// that is not there yet (switched off when the service started). cause is
+// kept as its Err. The first SetSampleRate opens the device, and clears the
+// error when that works.
+func detachedBitPerfectSink(device string, bufferMs int, channels channelLayout, cause error) sink {
+	if device == "" {
+		device = defaultALSADevice
+	}
+	s := &alsaSink{device: device, bufferMs: bufferMs, channels: channels, suspended: true}
+	s.stateCond = sync.NewCond(&s.stateMu)
+	s.fatalErr = fmt.Errorf("output device %q unavailable: %w", device, cause)
+	return s
+}
+
 func (s *alsaSink) Lock()   { s.mu.Lock() }
 func (s *alsaSink) Unlock() { s.mu.Unlock() }
 
@@ -285,6 +299,9 @@ func (s *alsaSink) SetSampleRate(rate int) (int, error) {
 
 	rateErr := s.openLocked(rate)
 	if rateErr == nil {
+		// The device works again: forget an earlier failure, so the next one
+		// is reported instead of being mistaken for the old one.
+		s.fatalErr = nil
 		return s.dev.rate, nil
 	}
 	if prev == 0 {

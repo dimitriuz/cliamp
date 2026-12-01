@@ -129,6 +129,13 @@ func newOutputSink(q Quality) (sk sink, bitPerfect bool, err error) {
 		if berr == nil {
 			return s, true, nil
 		}
+		// Keep the ALSA sink, closed, so the first track retries the device:
+		// falling back to the standard output would play into whatever the
+		// system default is, which on a DAC-only box is a sink nothing hears.
+		if d := detachedBitPerfectSink(q.BitPerfectDevice, q.BufferMs, channelLayout{}, berr); d != nil {
+			applog.UserError("bit-perfect output unavailable, will retry when a track plays: %v", berr)
+			return d, true, nil
+		}
 		applog.Error("bit-perfect output unavailable, using the standard output: %v", berr)
 	}
 	b, err := newBeepSink(q.SampleRate, q.BufferMs)
@@ -168,10 +175,15 @@ func (p *Player) OutputError() error {
 // failure is kept and logged, and playback stops, so the player never reports
 // "playing" into a dead device.
 func (p *Player) pollSinkHealth() {
-	err := p.out().Err()
-	if err == nil {
-		return
+	if err := p.out().Err(); err != nil {
+		p.failOutput(err)
 	}
+}
+
+// failOutput records why the output stopped working, tells the user, and stops
+// playback. Only the first failure since the last recovery is acted on. It
+// must not be called with lifecycleMu held: Stop takes it.
+func (p *Player) failOutput(err error) {
 	p.failMu.Lock()
 	if p.outputErr != nil {
 		p.failMu.Unlock()
@@ -181,6 +193,14 @@ func (p *Player) pollSinkHealth() {
 	p.failMu.Unlock()
 	applog.UserError("audio output failed, stopping playback: %v", err)
 	p.Stop()
+}
+
+// clearOutputError forgets a failure once the output works again, so the next
+// one is reported.
+func (p *Player) clearOutputError() {
+	p.failMu.Lock()
+	p.outputErr = nil
+	p.failMu.Unlock()
 }
 
 // watchSinkFailures asks a sink that can report device loss to call
@@ -220,7 +240,12 @@ func (p *Player) decodeRate(path string) beep.SampleRate {
 // and the error is returned with that current rate.
 func (p *Player) applyTrackRate(native int) (int, error) {
 	cur := int(p.sr)
-	if !p.bitperfect || p.sink == nil || native <= 0 || native == cur {
+	if !p.bitperfect || p.sink == nil || native <= 0 {
+		return cur, nil
+	}
+	// A rate that matches is not enough: after the device was lost the sink has
+	// nothing open and reports 0, and it must be reopened even at the same rate.
+	if native == cur && p.sink.SampleRate() == cur {
 		return cur, nil
 	}
 	got, err := p.sink.SetSampleRate(native)
@@ -236,23 +261,57 @@ func (p *Player) applyTrackRate(native int) (int, error) {
 	return got, nil
 }
 
-// fitPipelineRate makes the device play tp at its own rate. It reports whether
-// the device rate changed, in which case the caller must rebuild the EQ and
-// tap chain, which are bound to the old rate. When the device refuses the
-// rate, tp is resampled to the device rate instead and false is returned.
-func (p *Player) fitPipelineRate(tp *trackPipeline) bool {
-	if !p.bitperfect || tp == nil {
-		return false
+// errOutputUnavailable is returned when no audio device could be opened for a
+// track, so there is nothing to resample to.
+var errOutputUnavailable = errors.New("no audio output device available")
+
+// outputLine is the one log line per track in bit-perfect mode: the track's
+// rate, the device's, the PCM format, and whether the device took the rate
+// exactly.
+func outputLine(source, device int, enc pcmEncoding, exact bool) string {
+	if source != device {
+		return fmt.Sprintf("output: source %d Hz, device %d Hz (%s), resampled", source, device, enc)
 	}
+	if exact {
+		return fmt.Sprintf("output: source %d Hz, device %d Hz (%s), exact", source, device, enc)
+	}
+	return fmt.Sprintf("output: source %d Hz, device %d Hz (%s), rate not confirmed exact", source, device, enc)
+}
+
+// fitPipelineRate makes the device play tp at its own rate. It reports whether
+// the caller must rebuild the EQ and tap chain and install it: the chain is
+// bound to the device rate, and the root streamer is cleared before a retune
+// so the old track cannot play at the new rate. When the device refuses the
+// rate, or settles on another one, tp is resampled to the device rate
+// instead. When no device can be opened at all it returns
+// errOutputUnavailable and tp is left alone.
+func (p *Player) fitPipelineRate(tp *trackPipeline) (rebuild bool, err error) {
+	if !p.bitperfect || tp == nil || p.sink == nil {
+		return false, nil
+	}
+	native := int(tp.format.SampleRate)
 	before := p.sr
-	got, err := p.applyTrackRate(int(tp.format.SampleRate))
-	if err != nil {
-		applog.Warn("output refused %d Hz (%v); resampling to %d Hz", tp.format.SampleRate, err, got)
+	if native > 0 && (native != int(p.sr) || p.sink.SampleRate() != int(p.sr)) {
+		p.out().Clear()
+		rebuild = true
+	}
+	got, aerr := p.applyTrackRate(native)
+	if got <= 0 {
+		return rebuild, fmt.Errorf("%w: %v", errOutputUnavailable, aerr)
+	}
+	if aerr != nil {
+		applog.Warn("output refused %d Hz (%v); resampling to %d Hz", native, aerr, got)
 	}
 	if beep.SampleRate(got) != tp.format.SampleRate {
 		tp.stream = resampleWithHeadroom(p.resampleQuality, tp.format.SampleRate, beep.SampleRate(got), tp.stream)
 	}
-	return p.sr != before
+	if aerr == nil {
+		p.clearOutputError()
+	}
+	if p.sink != nil {
+		applog.Info("%s", outputLine(native, got, p.sink.Encoding(), p.sink.RateExact()))
+	}
+	return rebuild || p.sr != before, nil
 }
 
 // beepOut is the sink a Player uses when none was set: cliamp's package-level
@@ -426,14 +485,6 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		go tp.close()
 		return nil
 	}
-	// In bit-perfect mode the device follows the track's own rate. This runs
-	// before any sink lock is taken: reopening the device waits for its writer.
-	rateChanged := p.fitPipelineRate(tp)
-
-	// The suspended speaker still holds the samples of a paused track. Only
-	// a plain resume of that track may play them.
-	p.resumeSpeaker(p.paused.Load())
-
 	// Collect old pipelines to close after releasing locks.
 	var oldCurrent, oldNext *trackPipeline
 
@@ -442,13 +493,30 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 	active := p.current
 	p.mu.Unlock()
 
-	if started {
+	if started && active != nil {
 		// A nav/pipe decoder may be blocked in Stream while the speaker mutex is
 		// held. Interrupt it first so source replacement can acquire the mutex.
-		if active != nil {
-			p.gapless.SetNext(nil)
-			active.interrupt()
-		}
+		// This also has to come before a retune: reopening the device waits for
+		// its writer, which may be stuck inside that decoder.
+		p.gapless.SetNext(nil)
+		active.interrupt()
+	}
+
+	// In bit-perfect mode the device follows the track's own rate. This runs
+	// before any sink lock is taken: reopening the device waits for its writer.
+	rateChanged, ferr := p.fitPipelineRate(tp)
+	if ferr != nil {
+		p.lifecycleMu.Unlock()
+		go tp.close()
+		p.failOutput(ferr)
+		return ferr
+	}
+
+	// The suspended speaker still holds the samples of a paused track. Only
+	// a plain resume of that track may play them.
+	p.resumeSpeaker(p.paused.Load())
+
+	if started {
 		// Lock the speaker so the goroutine finishes any in-progress Stream()
 		// call before we swap the source and unpause. The ctrl.Paused write
 		// must happen under the speaker lock because the audio thread reads it

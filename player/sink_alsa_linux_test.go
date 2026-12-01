@@ -137,3 +137,53 @@ func TestAlsaSinkRecordFatalWithoutHandler(t *testing.T) {
 		t.Fatal("the failure was not recorded")
 	}
 }
+
+// Review finding 6: with the DAC off at start, a bit-perfect player must keep
+// an ALSA sink that can open the device later, not fall back to the standard
+// output (which on a DAC-only box plays into silence).
+func TestOutputSinkStaysALSAWhenTheDeviceIsMissing(t *testing.T) {
+	sk, bitPerfect, err := newOutputSink(Quality{
+		SampleRate: 44100, BufferMs: 250, ResampleQuality: 1,
+		BitPerfect: true, BitPerfectDevice: "hw:CARD=NoSuchCardXYZ,DEV=0",
+	})
+	if err != nil {
+		t.Fatalf("newOutputSink: %v", err)
+	}
+	if !bitPerfect {
+		t.Fatal("a missing device must not turn bit-perfect off")
+	}
+	if _, ok := sk.(*alsaSink); !ok {
+		t.Fatalf("sink is %T, want the ALSA sink", sk)
+	}
+	if sk.Err() == nil {
+		t.Fatal("the missing device was not recorded on the sink")
+	}
+	if sk.SampleRate() != 0 {
+		t.Fatalf("SampleRate() = %d with no device, want 0", sk.SampleRate())
+	}
+}
+
+// A reopen that succeeds clears the stale failure, so the next one is reported.
+func TestAlsaSinkReopenClearsFatalError(t *testing.T) {
+	device := os.Getenv("CLIAMP_TEST_ALSA_DEVICE")
+	if device == "" {
+		t.Skip("set CLIAMP_TEST_ALSA_DEVICE to run against hardware")
+	}
+	sk, err := newBitPerfectSink(device, 44100, 250, channelLayout{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sk.Close()
+	s := sk.(*alsaSink)
+	s.devMu.Lock()
+	s.closeLocked()
+	s.fatalErr = errors.New("simulated unplug")
+	s.devMu.Unlock()
+
+	if got, err := s.SetSampleRate(44100); err != nil || got != 44100 {
+		t.Fatalf("reopen at the same rate = %d, %v", got, err)
+	}
+	if s.Err() != nil {
+		t.Fatalf("Err() = %v after a successful reopen, want nil", s.Err())
+	}
+}
