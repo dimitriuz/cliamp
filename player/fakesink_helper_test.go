@@ -18,6 +18,7 @@ type fakeSink struct {
 	err         error        // returned by Err()
 	played      beep.Streamer
 	dropped     int
+	failHandler func()
 }
 
 var _ sink = (*fakeSink)(nil)
@@ -67,5 +68,12 @@ func (f *fakeSink) Err() error {
 func (f *fakeSink) setErr(err error) {
 	f.mu.Lock()
 	f.err = err
+	f.mu.Unlock()
+}
+
+// SetFatalHandler records the player's failure handler, like alsaSink does.
+func (f *fakeSink) SetFatalHandler(h func()) {
+	f.mu.Lock()
+	f.failHandler = h
 	f.mu.Unlock()
 }

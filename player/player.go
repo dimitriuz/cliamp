@@ -55,6 +55,8 @@ type Player struct {
 	gapless         *gaplessStreamer
 	current         *trackPipeline // active track's resources
 	nextPipeline    *trackPipeline // preloaded track's resources
+	failMu          sync.Mutex     // guards outputErr
+	outputErr       error          // why the output stopped working, nil while healthy
 	bufferMs        int            // speaker buffer in milliseconds, for resizing buffers on a rate change
 	sink            sink           // audio output; nil means the package-level speaker (tests)
 	bitperfect      bool           // the sink follows each track's native sample rate
@@ -151,6 +153,42 @@ func (p *Player) canPreload(next int) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return next == int(p.sr)
+}
+
+// OutputError returns why the audio output stopped working, or nil while it
+// works. After a failure the player has stopped playing; start a track again
+// once the device is back.
+func (p *Player) OutputError() error {
+	p.failMu.Lock()
+	defer p.failMu.Unlock()
+	return p.outputErr
+}
+
+// pollSinkHealth checks whether the sink has failed for good. The first
+// failure is kept and logged, and playback stops, so the player never reports
+// "playing" into a dead device.
+func (p *Player) pollSinkHealth() {
+	err := p.out().Err()
+	if err == nil {
+		return
+	}
+	p.failMu.Lock()
+	if p.outputErr != nil {
+		p.failMu.Unlock()
+		return
+	}
+	p.outputErr = err
+	p.failMu.Unlock()
+	applog.UserError("audio output failed, stopping playback: %v", err)
+	p.Stop()
+}
+
+// watchSinkFailures asks a sink that can report device loss to call
+// pollSinkHealth when it happens.
+func (p *Player) watchSinkFailures() {
+	if n, ok := p.sink.(interface{ SetFatalHandler(func()) }); ok {
+		n.SetFatalHandler(p.pollSinkHealth)
+	}
 }
 
 // toDeviceRate converts a decoded stream at rate 'from' to the device rate.
@@ -276,6 +314,7 @@ func New(q Quality) (*Player, error) {
 		return nil, fmt.Errorf("audio output unavailable: %w%s", err, audioOutputHint())
 	}
 	p.suspended = true
+	p.watchSinkFailures()
 	p.gapless.onSwap = func(token uint64) {
 		// Called from audio thread (goroutine) when gapless transition occurs.
 		// Swap current ← nextPipeline and close the old one. The API metadata

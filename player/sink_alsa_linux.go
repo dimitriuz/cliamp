@@ -95,6 +95,8 @@ type alsaSink struct {
 	// even after handleFatal's fallback restores playback; see Err().
 	// Guarded by devMu.
 	fatalErr error
+	// onFatal is called when the device failed for good. Guarded by devMu.
+	onFatal func()
 }
 
 // alsaDevice is one open incarnation of the device. Reopening at a new rate
@@ -461,15 +463,12 @@ func stopped(dev *alsaDevice) bool {
 }
 
 // handleFatal responds to a write failure snd_pcm_recover could not fix by
-// retiring the dead handle and trying to reopen a working device at the same
-// rate, so playback keeps going instead of falling silent.
-//
-// It first retries the same device once: the failure may be transient (a
-// momentary USB hiccup) rather than the device actually being gone. Only if
-// the retry also fails does it fall back to defaultALSADevice, which routes
-// through whatever sound server owns the card and is very likely to succeed
-// — at the cost of the bit-perfect guarantee, which RateExact's existing
-// honesty check already reports correctly once we're on it.
+// retiring the dead handle and trying once to reopen the same device at the
+// same rate: the failure may be a momentary USB hiccup rather than the device
+// being gone. If that retry fails too, the failure is recorded and reported
+// through the fatal handler, and playback stops. It deliberately does not fall
+// back to defaultALSADevice: that routes through a sound server, which may be
+// resampling or, as on a DAC-only box, pointing at a sink nothing listens to.
 func (s *alsaSink) handleFatal(dev *alsaDevice, cause error) {
 	s.devMu.Lock()
 	defer s.devMu.Unlock()
@@ -492,37 +491,29 @@ func (s *alsaSink) handleFatal(dev *alsaDevice, cause error) {
 		applog.Debug("alsa: retry %s failed: %v", s.device, err)
 	}
 
-	if s.device == defaultALSADevice {
-		if s.fatalErr == nil {
-			s.fatalErr = fmt.Errorf("output device %q failed (%w)", s.device, cause)
-		}
-		applog.Debug("alsa: no working device found after %s failed", cause)
-		return
+	s.recordFatalLocked(cause)
+}
+
+// recordFatalLocked keeps the first reason the device stopped working, for
+// Err, and tells the fatal handler. devMu must be held. The handler runs on its
+// own goroutine, because it stops the player, which takes locks that this
+// sink's other methods need.
+func (s *alsaSink) recordFatalLocked(cause error) {
+	if s.fatalErr == nil {
+		s.fatalErr = fmt.Errorf("output device %q failed: %w", s.device, cause)
 	}
-	if !s.fallbackToDefault(dev.rate, cause) {
-		applog.Debug("alsa: no working device found after %s failed", cause)
+	applog.Debug("alsa: no working device found after %s failed", cause)
+	if s.onFatal != nil {
+		go s.onFatal()
 	}
 }
 
-// fallbackToDefault gives up on the configured device and tries to bring
-// playback back on defaultALSADevice at rate instead, recording cause as the
-// reason (once — fatalErr is never overwritten by a later call) so it stays
-// visible via Err() for the rest of the session. Used by handleFatal when a
-// write failure snd_pcm_recover couldn't fix. devMu must be held by the
-// caller. Reports whether a working device is now installed.
-func (s *alsaSink) fallbackToDefault(rate int, cause error) bool {
-	if s.fatalErr == nil {
-		s.fatalErr = fmt.Errorf("output device %q unavailable (%w), switched to %q", s.device, cause, defaultALSADevice)
-	}
-	newDev, err := openALSADeviceExact(defaultALSADevice, rate, s.bufferMs, s.channels)
-	if err != nil {
-		applog.Debug("alsa: fallback %s failed: %v", defaultALSADevice, err)
-		return false
-	}
-	s.device = defaultALSADevice
-	s.dev = newDev
-	go s.writeLoop(newDev)
-	return true
+// SetFatalHandler registers a function that is called, on its own goroutine,
+// when the device fails and could not be reopened.
+func (s *alsaSink) SetFatalHandler(h func()) {
+	s.devMu.Lock()
+	s.onFatal = h
+	s.devMu.Unlock()
 }
 
 // isVirtualALSADevice reports whether device is likely backed by a sound

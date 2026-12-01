@@ -3,6 +3,7 @@
 package player
 
 import (
+	"errors"
 	"os"
 	"sync"
 	"testing"
@@ -103,5 +104,36 @@ func TestAlsaSinkReopenWhileWriterBlocked(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("SetSampleRate did not return within 2s: the reopen is waiting on a blocked writer")
+	}
+}
+
+func TestAlsaSinkRecordFatalKeepsFirstErrorAndNotifies(t *testing.T) {
+	s := &alsaSink{device: "hw:CARD=E30,DEV=0"}
+	calls := make(chan struct{}, 4)
+	s.SetFatalHandler(func() { calls <- struct{}{} })
+
+	first := errors.New("write: no such device")
+	s.devMu.Lock()
+	s.recordFatalLocked(first)
+	s.recordFatalLocked(errors.New("a second failure"))
+	s.devMu.Unlock()
+
+	if got := s.Err(); !errors.Is(got, first) {
+		t.Fatalf("Err() = %v, want the first failure kept", got)
+	}
+	select {
+	case <-calls:
+	case <-time.After(time.Second):
+		t.Fatal("the failure handler was not called")
+	}
+}
+
+func TestAlsaSinkRecordFatalWithoutHandler(t *testing.T) {
+	s := &alsaSink{device: "hw:CARD=E30,DEV=0"}
+	s.devMu.Lock()
+	s.recordFatalLocked(errors.New("write: no such device"))
+	s.devMu.Unlock()
+	if s.Err() == nil {
+		t.Fatal("the failure was not recorded")
 	}
 }
