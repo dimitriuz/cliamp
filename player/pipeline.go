@@ -140,6 +140,17 @@ func (p *Player) prefetchNetworkPipeline(tp *trackPipeline, enabled bool) *track
 	return tp
 }
 
+// chainedOggTarget is the rate a chained Ogg stream is delivered at. Every
+// link is resampled to it. In bit-perfect mode it is 0, which means the first
+// link's own rate: the device is retuned to that, and later links that differ
+// are resampled to it, so the device never reopens in the middle of a stream.
+func (p *Player) chainedOggTarget() beep.SampleRate {
+	if p.bitperfect {
+		return 0
+	}
+	return p.sr
+}
+
 // bufferedPipeline decodes a progressive navBuffer download through ffmpeg.
 // ffmpeg reads from the buffer through stdin and produces PCM as soon as the
 // first frames arrive, so playback does not wait for the full download.
@@ -441,7 +452,7 @@ func (p *Player) buildPipeline(path string, knownDuration time.Duration) (*track
 // Icecast OGG/Vorbis radio streams that re-initializes the decoder at each
 // logical bitstream boundary.
 func (p *Player) buildChainedOggPipeline(rc io.ReadCloser, onMeta func(string)) (*trackPipeline, error) {
-	cs, format, err := newChainedOggStreamer(rc, p.sr, p.resampleQuality, onMeta)
+	cs, format, err := newChainedOggStreamer(rc, p.chainedOggTarget(), p.resampleQuality, onMeta)
 	if err != nil {
 		rc.Close()
 		return nil, fmt.Errorf("decode chained ogg: %w", err)

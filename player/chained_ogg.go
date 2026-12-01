@@ -41,10 +41,19 @@ type chainedOggStreamer struct {
 	err             error
 }
 
+// newChainedOggStreamer opens a chained Ogg stream and delivers it at
+// targetSR; 0 selects the first link's own rate. The returned format is the
+// first link's, so callers can read its native rate.
 func newChainedOggStreamer(rc io.ReadCloser, targetSR beep.SampleRate, resampleQuality int, onMeta func(string)) (*chainedOggStreamer, beep.Format, error) {
 	reader, err := oggvorbis.NewReader(noCloseReader{rc})
 	if err != nil {
 		return nil, beep.Format{}, err
+	}
+
+	// A target of 0 means "the first link's own rate": every later link is
+	// resampled to it, so the output rate stays fixed for the whole stream.
+	if targetSR == 0 {
+		targetSR = beep.SampleRate(reader.SampleRate())
 	}
 
 	cs := &chainedOggStreamer{
