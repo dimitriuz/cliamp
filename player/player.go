@@ -2,6 +2,7 @@ package player
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -133,6 +134,23 @@ func newOutputSink(q Quality) (sk sink, bitPerfect bool, err error) {
 		return nil, false, err
 	}
 	return b, false, nil
+}
+
+// errPreloadAcrossRates is returned when the next track runs at a different
+// sample rate than the device. Playback falls back to a non-gapless start.
+var errPreloadAcrossRates = errors.New("next track has another sample rate: not preloaded")
+
+// canPreload reports whether a track at next Hz can be chained gapless behind
+// the playing one. Outside bit-perfect mode every stream is resampled to the
+// device rate, so any track can. In bit-perfect mode only a track at the
+// device's own rate can; an unknown rate is allowed.
+func (p *Player) canPreload(next int) bool {
+	if !p.bitperfect || next <= 0 {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return next == int(p.sr)
 }
 
 // toDeviceRate converts a decoded stream at rate 'from' to the device rate.
@@ -472,6 +490,12 @@ func (p *Player) PreloadForGeneration(path string, knownDuration time.Duration, 
 // preloadPipelineForGeneration queues a ready trackPipeline for gapless
 // transition, unless generation is not 0 and no longer current.
 func (p *Player) preloadPipelineForGeneration(tp *trackPipeline, generation uint64) error {
+	// A track at another rate cannot chain gapless: the device has to reopen.
+	// The error makes the caller fall back to a normal start for that track.
+	if !p.canPreload(int(tp.format.SampleRate)) {
+		go tp.close()
+		return errPreloadAcrossRates
+	}
 	// Lock speaker to atomically swap the gapless next stream, ensuring no
 	// in-flight transition reads from the old pipeline we're about to close.
 	p.out().Lock()

@@ -3,8 +3,12 @@
 package player
 
 import (
+	"os"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/gopxl/beep/v2/generators"
 )
 
 func TestIsVirtualALSADevice(t *testing.T) {
@@ -60,5 +64,44 @@ func TestAlsaSinkDropIsConsumedOnce(t *testing.T) {
 	}
 	if s.takeDrop() {
 		t.Fatal("one Drop must discard the queue once, not twice")
+	}
+}
+
+// TestAlsaSinkReopenWhileWriterBlocked needs a real ALSA device. Set
+// CLIAMP_TEST_ALSA_DEVICE, for example to hw:CARD=Loopback,DEV=0. After a
+// short play the writer is parked inside snd_pcm_writei on a full buffer, and
+// a retune must still return promptly instead of waiting for it.
+func TestAlsaSinkReopenWhileWriterBlocked(t *testing.T) {
+	device := os.Getenv("CLIAMP_TEST_ALSA_DEVICE")
+	if device == "" {
+		t.Skip("set CLIAMP_TEST_ALSA_DEVICE (for example hw:CARD=Loopback,DEV=0) to run against hardware")
+	}
+	sk, err := newBitPerfectSink(device, 44100, 250, channelLayout{})
+	if err != nil {
+		t.Fatalf("open %s: %v", device, err)
+	}
+	defer sk.Close()
+	sk.Play(generators.Silence(-1))
+	if err := sk.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+
+	type result struct {
+		rate int
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rate, err := sk.SetSampleRate(48000)
+		done <- result{rate, err}
+	}()
+	select {
+	case r := <-done:
+		if r.err != nil || r.rate != 48000 {
+			t.Fatalf("SetSampleRate(48000) = %d, %v", r.rate, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetSampleRate did not return within 2s: the reopen is waiting on a blocked writer")
 	}
 }

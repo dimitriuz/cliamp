@@ -1,10 +1,13 @@
 package player
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gopxl/beep/v2"
 	"github.com/gopxl/beep/v2/generators"
@@ -272,5 +275,128 @@ func TestPlayPipelineSameRateKeepsChain(t *testing.T) {
 	}
 	if len(f.setCalls) != 0 {
 		t.Fatalf("same-rate tracks reopened the device: %v", f.setCalls)
+	}
+}
+
+func TestCanPreloadAcrossRates(t *testing.T) {
+	tests := []struct {
+		name       string
+		bitperfect bool
+		device     int
+		next       int
+		want       bool
+	}{
+		{"same rate stays gapless", true, 44100, 44100, true},
+		{"different rate cannot chain", true, 44100, 96000, false},
+		{"unknown next rate is allowed", true, 44100, 0, true},
+		{"normal mode resamples, so any rate chains", false, 44100, 96000, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newBitPerfectTestPlayer(newFakeSink(tt.device), tt.device)
+			p.bitperfect = tt.bitperfect
+			if got := p.canPreload(tt.next); got != tt.want {
+				t.Fatalf("canPreload(%d) at %d Hz = %v, want %v", tt.next, tt.device, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestPreloadAcrossRatesIsRefused(t *testing.T) {
+	p := newBitPerfectTestPlayer(newFakeSink(96000), 96000)
+	p.gapless = &gaplessStreamer{}
+	tp, err := p.buildPipeline(writeTestWAV(t, 48000, 4800), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = p.preloadPipelineForGeneration(tp, 0)
+	if !errors.Is(err, errPreloadAcrossRates) {
+		t.Fatalf("preload error = %v, want errPreloadAcrossRates", err)
+	}
+	if p.HasPreload() {
+		t.Fatal("a refused preload must not be queued")
+	}
+}
+
+func TestPreloadSameRateIsKept(t *testing.T) {
+	p := newBitPerfectTestPlayer(newFakeSink(48000), 48000)
+	p.gapless = &gaplessStreamer{}
+	tp, err := p.buildPipeline(writeTestWAV(t, 48000, 4800), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.preloadPipelineForGeneration(tp, 0); err != nil {
+		t.Fatalf("same-rate preload failed: %v", err)
+	}
+	if !p.HasPreload() {
+		t.Fatal("a same-rate preload must be queued for gapless playback")
+	}
+}
+
+func TestRateChangeNotUnderSinkLock(t *testing.T) {
+	f := newFakeSink(44100)
+	p := newBitPerfectTestPlayer(f, 44100)
+	p.gapless = &gaplessStreamer{}
+	p.speakerBufferFrames = 11025
+	p.tapBufferFrames = tapRingFrames(11025)
+	p.suspended = true
+	for _, rate := range []int{96000, 48000, 192000} {
+		tp, err := p.buildPipeline(writeTestWAV(t, rate, rate/10), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.playPipelineForGeneration(tp, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(f.lockedOnSet) != 3 {
+		t.Fatalf("expected 3 retunes, got %v", f.setCalls)
+	}
+	for i, held := range f.lockedOnSet {
+		if held {
+			t.Fatalf("retune %d (%d Hz) ran with the sink lock held", i, f.setCalls[i])
+		}
+	}
+}
+
+func TestRapidSkipsAcrossRatesDoNotDeadlock(t *testing.T) {
+	f := newFakeSink(44100)
+	p := newBitPerfectTestPlayer(f, 44100)
+	p.gapless = &gaplessStreamer{}
+	p.speakerBufferFrames = 11025
+	p.tapBufferFrames = tapRingFrames(11025)
+	p.suspended = true
+
+	rates := []int{44100, 96000, 48000, 192000}
+	const perWorker = 12
+	pipelines := make([]*trackPipeline, 0, 3*perWorker)
+	for i := 0; i < 3*perWorker; i++ {
+		rate := rates[i%len(rates)]
+		tp, err := p.buildPipeline(writeTestWAV(t, rate, rate/50), 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipelines = append(pipelines, tp)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var wg sync.WaitGroup
+		for w := 0; w < 3; w++ {
+			wg.Add(1)
+			go func(batch []*trackPipeline) {
+				defer wg.Done()
+				for _, tp := range batch {
+					_ = p.playPipelineForGeneration(tp, 0)
+				}
+			}(pipelines[w*perWorker : (w+1)*perWorker])
+		}
+		wg.Wait()
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rapid track changes across rates deadlocked")
 	}
 }
