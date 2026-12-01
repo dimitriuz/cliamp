@@ -54,6 +54,7 @@ type Player struct {
 	gapless         *gaplessStreamer
 	current         *trackPipeline // active track's resources
 	nextPipeline    *trackPipeline // preloaded track's resources
+	bufferMs        int            // speaker buffer in milliseconds, for resizing buffers on a rate change
 	sink            sink           // audio output; nil means the package-level speaker (tests)
 	bitperfect      bool           // the sink follows each track's native sample rate
 	started         bool           // true after first speaker.Play()
@@ -134,6 +135,70 @@ func newOutputSink(q Quality) (sk sink, bitPerfect bool, err error) {
 	return b, false, nil
 }
 
+// toDeviceRate converts a decoded stream at rate 'from' to the device rate.
+// In bit-perfect mode the stream stays at its own rate: fitPipelineRate
+// retunes the device to it when the track starts.
+func (p *Player) toDeviceRate(from beep.SampleRate, s beep.Streamer) beep.Streamer {
+	if p.bitperfect {
+		return s
+	}
+	return resampleWithHeadroom(p.resampleQuality, from, p.sr, s)
+}
+
+// decodeRate is the rate to ask FFmpeg to decode path at. In bit-perfect mode
+// it is the file's own rate when ffprobe can read it; otherwise, and always
+// outside bit-perfect mode, it is the device rate.
+func (p *Player) decodeRate(path string) beep.SampleRate {
+	if p.bitperfect {
+		if r := probeNativeRate(path); r > 0 {
+			return beep.SampleRate(r)
+		}
+	}
+	return p.sr
+}
+
+// applyTrackRate retunes the output device to a track's native rate and
+// reports the rate the device now runs at. It does nothing outside bit-perfect
+// mode, for a rate the device already has, or for an unknown rate. When the
+// sink refuses the rate, the device keeps its current rate, p.sr is unchanged,
+// and the error is returned with that current rate.
+func (p *Player) applyTrackRate(native int) (int, error) {
+	cur := int(p.sr)
+	if !p.bitperfect || p.sink == nil || native <= 0 || native == cur {
+		return cur, nil
+	}
+	got, err := p.sink.SetSampleRate(native)
+	if err != nil {
+		return got, err
+	}
+	p.mu.Lock()
+	p.sr = beep.SampleRate(got)
+	frames := p.sr.N(time.Duration(p.bufferMs) * time.Millisecond)
+	p.speakerBufferFrames = frames
+	p.tapBufferFrames = tapRingFrames(frames)
+	p.mu.Unlock()
+	return got, nil
+}
+
+// fitPipelineRate makes the device play tp at its own rate. It reports whether
+// the device rate changed, in which case the caller must rebuild the EQ and
+// tap chain, which are bound to the old rate. When the device refuses the
+// rate, tp is resampled to the device rate instead and false is returned.
+func (p *Player) fitPipelineRate(tp *trackPipeline) bool {
+	if !p.bitperfect || tp == nil {
+		return false
+	}
+	before := p.sr
+	got, err := p.applyTrackRate(int(tp.format.SampleRate))
+	if err != nil {
+		applog.Warn("output refused %d Hz (%v); resampling to %d Hz", tp.format.SampleRate, err, got)
+	}
+	if beep.SampleRate(got) != tp.format.SampleRate {
+		tp.stream = resampleWithHeadroom(p.resampleQuality, tp.format.SampleRate, beep.SampleRate(got), tp.stream)
+	}
+	return p.sr != before
+}
+
 // beepOut is the sink a Player uses when none was set: cliamp's package-level
 // speaker. Tests that build a bare Player rely on it.
 var beepOut = &beepSink{}
@@ -164,9 +229,14 @@ func New(q Quality) (*Player, error) {
 	if bitDepth != 32 {
 		bitDepth = 16
 	}
+	if bitPerfect {
+		// FFmpeg-decoded formats must keep up to 24 bits, so decode to float.
+		bitDepth = 32
+	}
 	p := &Player{
 		sink:                sk,
 		bitperfect:          bitPerfect,
+		bufferMs:            q.BufferMs,
 		sr:                  sr,
 		resampleQuality:     q.ResampleQuality,
 		bitDepth:            bitDepth,
@@ -271,6 +341,23 @@ func (p *Player) playAt(path string, knownDuration, offset time.Duration, genera
 	return p.playPipelineForGeneration(tp, generation)
 }
 
+// buildChainLocked builds the long-lived processing chain around the gapless
+// streamer: speed, the ten EQ filters, the tap, and volume with mono. The
+// filters and the tap depend on the device rate, so a rate change builds the
+// chain again. It sets p.tap. The caller holds p.mu.
+func (p *Player) buildChainLocked() *beep.Ctrl {
+	var s beep.Streamer = p.gapless
+	s = newSpeedStreamer(s, &p.speed)
+
+	for i := range 10 {
+		s = newBiquad(s, eqFreqs[i], 1.4, &p.eqBands[i], float64(p.sr))
+	}
+
+	p.tap = newTap(s, p.tapBufferFrames, int(p.sr), p.speakerBufferFrames)
+	s = &volumeStreamer{s: p.tap, vol: &p.volume, mono: &p.mono, cachedDB: math.NaN()}
+	return &beep.Ctrl{Streamer: s}
+}
+
 // playPipelineForGeneration wires a ready-to-play trackPipeline into the
 // speaker chain, unless generation is not 0 and no longer current. On the
 // first call it builds the long-lived speed → EQ → tap → volume → ctrl chain.
@@ -282,6 +369,10 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		go tp.close()
 		return nil
 	}
+	// In bit-perfect mode the device follows the track's own rate. This runs
+	// before any sink lock is taken: reopening the device waits for its writer.
+	rateChanged := p.fitPipelineRate(tp)
+
 	// The suspended speaker still holds the samples of a paused track. Only
 	// a plain resume of that track may play them.
 	p.resumeSpeaker(p.paused.Load())
@@ -305,6 +396,7 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		// call before we swap the source and unpause. The ctrl.Paused write
 		// must happen under the speaker lock because the audio thread reads it
 		// on every Stream() call.
+		var rebuilt *beep.Ctrl
 		p.out().Lock()
 		p.gapless.Replace(tp.stream)
 		p.gaplessAdvance.Store(false)
@@ -316,8 +408,18 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		p.nextPipeline = nil
 		p.playing.Store(true)
 		p.paused.Store(false)
+		if rateChanged {
+			// The EQ filters and the tap are bound to the old device rate.
+			rebuilt = p.buildChainLocked()
+			p.ctrl = rebuilt
+		}
 		p.mu.Unlock()
 		p.out().Unlock()
+		if rebuilt != nil {
+			// Play takes the sink lock itself, so it runs after Unlock.
+			p.out().Clear()
+			p.out().Play(rebuilt)
+		}
 	} else {
 		// TogglePause and Stop read p.ctrl under the speaker lock, so the
 		// first start writes it under that lock too.
@@ -327,16 +429,7 @@ func (p *Player) playPipelineForGeneration(tp *trackPipeline, generation uint64)
 		p.gaplessAdvance.Store(false)
 
 		// Build the long-lived pipeline once
-		var s beep.Streamer = p.gapless
-		s = newSpeedStreamer(s, &p.speed)
-
-		for i := range 10 {
-			s = newBiquad(s, eqFreqs[i], 1.4, &p.eqBands[i], float64(p.sr))
-		}
-
-		p.tap = newTap(s, p.tapBufferFrames, int(p.sr), p.speakerBufferFrames)
-		s = &volumeStreamer{s: p.tap, vol: &p.volume, mono: &p.mono, cachedDB: math.NaN()}
-		ctrl := &beep.Ctrl{Streamer: s}
+		ctrl := p.buildChainLocked()
 		p.ctrl = ctrl
 		p.started = true
 		p.current = tp

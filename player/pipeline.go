@@ -146,7 +146,7 @@ func (p *Player) prefetchNetworkPipeline(tp *trackPipeline, enabled bool) *track
 // navFFmpegStreamer.Seek restarts ffmpeg from the buffered header with a time
 // offset, so a seek needs no HTTP reconnect.
 func (p *Player) bufferedPipeline(path string, nb *navBuffer, contentLen int64) (*trackPipeline, error) {
-	decoder, format, err := decodeNavFFmpeg(nb, p.sr, p.bitDepth)
+	decoder, format, err := decodeNavFFmpeg(nb, p.decodeRate(path), p.bitDepth)
 	if err != nil {
 		nb.Close()
 		return nil, fmt.Errorf("decode source: %w", err)
@@ -166,7 +166,7 @@ func (p *Player) bufferedPipeline(path string, nb *navBuffer, contentLen int64) 
 // The pipeline cannot seek. live marks an ICY radio response, and prefetch
 // keeps network decoding off the speaker callback.
 func (p *Player) ffmpegURLPipeline(path string, live, prefetch bool) (*trackPipeline, error) {
-	decoder, format, err := decodeFFmpegStream(path, p.sr, p.bitDepth)
+	decoder, format, err := decodeFFmpegStream(path, p.decodeRate(path), p.bitDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -186,7 +186,7 @@ func (p *Player) ffmpegURLPipeline(path string, live, prefetch bool) (*trackPipe
 // at once instead of after the whole file is decoded to memory. A seek
 // restarts ffmpeg with -ss.
 func (p *Player) localFFmpegPipeline(path string) (*trackPipeline, error) {
-	decoder, format, err := decodeFFmpegLocal(path, p.sr, p.bitDepth)
+	decoder, format, err := decodeFFmpegLocal(path, p.decodeRate(path), p.bitDepth)
 	if err != nil {
 		return nil, fmt.Errorf("decode: %w", err)
 	}
@@ -239,7 +239,7 @@ func (p *Player) buildPipeline(path string, knownDuration time.Duration) (*track
 		if err != nil {
 			return nil, fmt.Errorf("custom streamer: %w", err)
 		}
-		s := resampleWithHeadroom(p.resampleQuality, format.SampleRate, p.sr, decoder)
+		s := p.toDeviceRate(format.SampleRate, decoder)
 		return &trackPipeline{
 			decoder:       decoder,
 			stream:        s,
@@ -421,7 +421,7 @@ func (p *Player) buildPipeline(path string, knownDuration time.Duration) (*track
 	// HTTP streams decoded natively read from a non-seekable http.Response.Body.
 	seekable := !remote
 
-	s := resampleWithHeadroom(p.resampleQuality, format.SampleRate, p.sr, decoder)
+	s := p.toDeviceRate(format.SampleRate, decoder)
 
 	tp := &trackPipeline{
 		decoder:       decoder,

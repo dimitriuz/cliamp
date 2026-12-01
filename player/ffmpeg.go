@@ -773,6 +773,33 @@ func probeFrames(path string, sr beep.SampleRate) int {
 	return probeFramesWithin(path, sr, ffprobeTimeout)
 }
 
+// probeNativeRate uses ffprobe to read a source's own sample rate, so
+// bit-perfect mode can ask ffmpeg to decode without resampling. path may be a
+// local file or an HTTP(S) URL. It returns 0 when the source cannot be probed
+// (ffprobe missing, no audio stream, unreachable URL, unexpected output) or
+// when ffprobe runs longer than ffprobeTimeout.
+func probeNativeRate(path string) int {
+	ctx, cancel := context.WithTimeout(context.Background(), ffprobeTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ffprobe",
+		"-v", "error",
+		"-select_streams", "a:0",
+		"-show_entries", "stream=sample_rate",
+		"-of", "default=noprint_wrappers=1:nokey=1",
+		path,
+	)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return 0
+	}
+	rate, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil || rate <= 0 {
+		return 0
+	}
+	return rate
+}
+
 func probeFramesWithin(path string, sr beep.SampleRate, timeout time.Duration) int {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
