@@ -116,3 +116,23 @@ func TestSaveExitResume(t *testing.T) {
 		})
 	}
 }
+
+func TestBitPerfectWarning(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  config.Config
+		warn bool
+	}{
+		{"off", config.Config{}, false},
+		{"off with device", config.Config{BitPerfectDevice: "hw:0,0"}, false},
+		{"on with device", config.Config{BitPerfect: true, BitPerfectDevice: "hw:CARD=E30,DEV=0"}, false},
+		{"on without device", config.Config{BitPerfect: true}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := bitPerfectWarning(tt.cfg) != ""; got != tt.warn {
+				t.Errorf("bitPerfectWarning warns = %v, want %v", got, tt.warn)
+			}
+		})
+	}
+}

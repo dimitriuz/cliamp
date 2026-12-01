@@ -152,6 +152,8 @@ cliamp track.mp3 --repeat all --mono ~/Music
 | `--buffer-ms` | int | 250 | 50-5000 |
 | `--resample-quality` | int | 4 | 1-4 |
 | `--bit-depth` | int | 16 | 16, 32 |
+| `--bitperfect` / `--no-bitperfect` | bool | false | Linux/ALSA: play each track at its own sample rate, without resampling. |
+| `--bitperfect-device` | string | | ALSA device for `--bitperfect`, for example `hw:CARD=E30,DEV=0`. |
 | `--audio-device` | string | | a device name from `--audio-device list`. `list` prints the devices and exits. |
 | `--playlist` | string | | local TOML playlist name |
 | `--log-level` | string | info | debug, info, warn, error |

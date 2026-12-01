@@ -291,12 +291,25 @@ func searchArgs(positional []string) ([]string, error) {
 	return []string{prefix + strings.Join(positional[1:], " ")}, nil
 }
 
+// bitPerfectWarning returns a warning for a bit-perfect setup that will not
+// bypass the sound server, or "" when there is nothing to warn about.
+func bitPerfectWarning(cfg config.Config) string {
+	if cfg.BitPerfect && cfg.BitPerfectDevice == "" {
+		return "bitperfect is on but bitperfect_device is empty: output goes through the system default device, which a sound server may resample"
+	}
+	return ""
+}
+
 // newPlayer opens the audio output that cfg selects. closePlayer releases
 // the player and then the audio device.
 func newPlayer(cfg config.Config) (p *player.Player, closePlayer func(), err error) {
 	releaseDevice := func() {}
 	if cfg.AudioDevice != "" {
 		releaseDevice = player.PrepareAudioDevice(cfg.AudioDevice)
+	}
+
+	if w := bitPerfectWarning(cfg); w != "" {
+		applog.Warn("%s", w)
 	}
 
 	sampleRate := cfg.SampleRate
@@ -309,10 +322,12 @@ func newPlayer(cfg config.Config) (p *player.Player, closePlayer func(), err err
 	}
 
 	p, err = player.New(player.Quality{
-		SampleRate:      sampleRate,
-		BufferMs:        cfg.BufferMs,
-		ResampleQuality: cfg.ResampleQuality,
-		BitDepth:        cfg.BitDepth,
+		SampleRate:       sampleRate,
+		BufferMs:         cfg.BufferMs,
+		ResampleQuality:  cfg.ResampleQuality,
+		BitDepth:         cfg.BitDepth,
+		BitPerfect:       cfg.BitPerfect,
+		BitPerfectDevice: cfg.BitPerfectDevice,
 	})
 	if err != nil {
 		releaseDevice()

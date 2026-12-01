@@ -17,6 +17,9 @@ type Quality struct {
 	BufferMs        int // speaker buffer in milliseconds
 	ResampleQuality int // beep resample quality factor (1–4)
 	BitDepth        int // PCM bit depth for FFmpeg output: 16 or 32 (32 = lossless)
+
+	BitPerfect       bool   // follow each track's native sample rate (Linux/ALSA only)
+	BitPerfectDevice string // ALSA device for bit-perfect output (empty = default)
 }
 
 // StreamerFactory creates a beep.StreamSeekCloser for a custom URI scheme

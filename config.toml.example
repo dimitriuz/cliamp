@@ -41,6 +41,8 @@ seek_large_step_sec = 30
 # buffer_ms = 250          # speaker buffer in ms (50-5000; try 2000 for unstable radio streams)
 # resample_quality = 4     # 1-4, where 4 is best
 # bit_depth = 16           # 16 or 32 (for FFmpeg-decoded formats)
+# bitperfect = false       # Linux/ALSA: play each track at its own sample rate, no resampling
+# bitperfect_device = ""   # ALSA device for bitperfect, e.g. "hw:CARD=E30,DEV=0"
 
 # Audio output device name. Empty uses the system default output.
 # Run "cliamp --audio-device list" and copy a name from the second column.

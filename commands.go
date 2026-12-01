@@ -55,6 +55,8 @@ func buildApp() *cli.Command {
 		&cli.IntFlag{Name: "buffer-ms", Usage: "speaker buffer in milliseconds (50-5000)", HideDefault: true},
 		&cli.IntFlag{Name: "resample-quality", Usage: "resample quality factor (1-4)", HideDefault: true},
 		&cli.IntFlag{Name: "bit-depth", Usage: "PCM bit depth: 16 or 32", HideDefault: true},
+		&cli.BoolWithInverseFlag{Name: "bitperfect", Usage: "Linux/ALSA: play each track at its own sample rate, without resampling"},
+		&cli.StringFlag{Name: "bitperfect-device", Usage: "ALSA device for --bitperfect, e.g. hw:CARD=E30,DEV=0"},
 		&cli.StringFlag{Name: "audio-device", Usage: "audio output device (use 'list' to show)"},
 		&cli.StringFlag{Name: "playlist", Usage: "load a local TOML playlist by name and start playing"},
 		&cli.StringFlag{Name: "log-level", Usage: "log level: debug, info, warn, error"},
@@ -210,6 +212,14 @@ func overridesFromFlags(c *cli.Command) (config.Overrides, error) {
 	if c.IsSet("bit-depth") {
 		v := int(c.Int("bit-depth"))
 		ov.BitDepth = &v
+	}
+	if c.IsSet("bitperfect") {
+		v := c.Bool("bitperfect")
+		ov.BitPerfect = &v
+	}
+	if c.IsSet("bitperfect-device") {
+		v := c.String("bitperfect-device")
+		ov.BitPerfectDevice = &v
 	}
 	if c.IsSet("audio-device") {
 		v := c.String("audio-device")

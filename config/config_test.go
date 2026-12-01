@@ -32,6 +32,12 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.BitDepth != 16 {
 		t.Errorf("BitDepth = %d, want 16", cfg.BitDepth)
 	}
+	if cfg.BitPerfect {
+		t.Error("BitPerfect should be false by default")
+	}
+	if cfg.BitPerfectDevice != "" {
+		t.Errorf("BitPerfectDevice = %q, want empty", cfg.BitPerfectDevice)
+	}
 	if cfg.PaddingH != 3 {
 		t.Errorf("PaddingH = %d, want 3", cfg.PaddingH)
 	}
@@ -532,6 +538,92 @@ func TestLoadSpotifyBitrate(t *testing.T) {
 	}
 }
 
+func TestLoadBitPerfect(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// appdir.Dir() checks these before HOME — without clearing them, this
+	// test would silently read/write wherever the test runner's own
+	// environment already points instead of the temp HOME above.
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CLIAMP_CONFIG_DIR", "")
+
+	// Path() — the same resolver Load() itself uses — rather than
+	// hand-joining HOME/.config/cliamp, so this test can't drift from
+	// Load()'s actual path resolution.
+	path, err := Path()
+	if err != nil {
+		t.Fatalf("Path() error = %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	data := []byte("bitperfect = true\nbitperfect_device = \"hw:0,0\"\n")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+
+	tests := []struct {
+		name string
+		got  any
+		want any
+	}{
+		{"BitPerfect", cfg.BitPerfect, true},
+		{"BitPerfectDevice", cfg.BitPerfectDevice, "hw:0,0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.got != tt.want {
+				t.Errorf("%s = %v, want %v", tt.name, tt.got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLoadBitPerfectAcceptsBoolVariants(t *testing.T) {
+	tests := []struct {
+		rawValue string
+		want     bool
+	}{
+		{"true", true},
+		{"True", true},
+		{"TRUE", true},
+		{`"true"`, true},
+		{"false", false},
+		{"nonsense", false}, // unparseable: leaves the zero value, same as val == "true" did
+	}
+	for _, tt := range tests {
+		t.Run(tt.rawValue, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", "")
+			t.Setenv("CLIAMP_CONFIG_DIR", "")
+
+			path, err := Path()
+			if err != nil {
+				t.Fatalf("Path() error = %v", err)
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatalf("MkdirAll: %v", err)
+			}
+			data := []byte("bitperfect = " + tt.rawValue + "\n")
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.BitPerfect != tt.want {
+				t.Errorf("bitperfect = %s: BitPerfect = %v, want %v", tt.rawValue, cfg.BitPerfect, tt.want)
+			}
+		})
+	}
+}
+
 func TestQobuzIsSet(t *testing.T) {
 	tests := []struct {
 		name string
@@ -810,16 +902,20 @@ func TestOverridesApply(t *testing.T) {
 	simplified := true
 	sr := 48000
 	play := true
+	bitPerfect := true
+	bitPerfectDevice := "hw:0,0"
 
 	overrides := Overrides{
-		Volume:     &vol,
-		Shuffle:    &shuffle,
-		Repeat:     &repeat,
-		Mono:       &mono,
-		Theme:      &theme,
-		Simplified: &simplified,
-		SampleRate: &sr,
-		Play:       &play,
+		Volume:           &vol,
+		Shuffle:          &shuffle,
+		Repeat:           &repeat,
+		Mono:             &mono,
+		Theme:            &theme,
+		Simplified:       &simplified,
+		SampleRate:       &sr,
+		Play:             &play,
+		BitPerfect:       &bitPerfect,
+		BitPerfectDevice: &bitPerfectDevice,
 	}
 
 	overrides.Apply(&cfg)
@@ -847,6 +943,12 @@ func TestOverridesApply(t *testing.T) {
 	}
 	if !cfg.AutoPlay {
 		t.Error("AutoPlay should be true")
+	}
+	if !cfg.BitPerfect {
+		t.Error("BitPerfect should be true")
+	}
+	if cfg.BitPerfectDevice != "hw:0,0" {
+		t.Errorf("BitPerfectDevice = %q, want hw:0,0", cfg.BitPerfectDevice)
 	}
 }
 

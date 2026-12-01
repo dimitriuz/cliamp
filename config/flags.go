@@ -14,15 +14,19 @@ type Overrides struct {
 	BufferMs        *int
 	ResampleQuality *int
 	BitDepth        *int
-	Play            *bool
-	Simplified      *bool
-	HideHelpBar     *bool
-	Expanded        *bool
-	AudioDevice     *string
-	Playlist        *string
-	LogLevel        *string
-	LowPower        *bool
-	ExpandPlaylist  *bool
+
+	BitPerfect       *bool
+	BitPerfectDevice *string
+
+	Play           *bool
+	Simplified     *bool
+	HideHelpBar    *bool
+	Expanded       *bool
+	AudioDevice    *string
+	Playlist       *string
+	LogLevel       *string
+	LowPower       *bool
+	ExpandPlaylist *bool
 }
 
 // Apply merges non-nil overrides into cfg and clamps the result.
@@ -62,6 +66,12 @@ func (o Overrides) Apply(cfg *Config) {
 	}
 	if o.BitDepth != nil {
 		cfg.BitDepth = *o.BitDepth
+	}
+	if o.BitPerfect != nil {
+		cfg.BitPerfect = *o.BitPerfect
+	}
+	if o.BitPerfectDevice != nil {
+		cfg.BitPerfectDevice = *o.BitPerfectDevice
 	}
 	if o.Simplified != nil {
 		cfg.Simplified = *o.Simplified

@@ -801,26 +801,30 @@ func (d *DownloadsConfig) set(key, val string) {
 
 // Config holds user preferences loaded from the config file.
 type Config struct {
-	Downloads        DownloadsConfig
-	Volume           float64     // dB, clamped at runtime to [VolumeMin, +6]
-	VolumeMin        float64     // dB floor, range [-90, 0]; default -50
-	VisVolumeLinked  bool        // when true, visualizer bar height follows volume; default true
-	EQ               [10]float64 // per-band gain in dB, range [-12, +12]
-	EQPreset         string      // preset name, or "" for custom
-	Repeat           string      // "off", "all", or "one"
-	Shuffle          bool
-	Mono             bool
-	Speed            float64                      // playback speed ratio: 0.25–2.0 (default 1.0)
-	AutoPlay         bool                         // start playback automatically on launch (radio streams, CLI tracks)
-	SeekStepLarge    int                          // seconds for Shift+Left/Right seek jumps
-	Provider         string                       // default provider key, a value that --provider accepts (default "cliamp")
-	Theme            string                       // theme name, or "" for ANSI default
-	Visualizer       string                       // visualizer mode name, or "" for default (Bars)
-	VisRows          int                          // visualizer height in rows at the full layout tier, or 0 for the built-in default
-	SampleRate       int                          // output sample rate: 22050, 44100, 48000, 96000, 192000
-	BufferMs         int                          // speaker buffer in milliseconds (50-5000)
-	ResampleQuality  int                          // beep resample quality factor (1–4)
-	BitDepth         int                          // PCM bit depth for FFmpeg output: 16 or 32
+	Downloads       DownloadsConfig
+	Volume          float64     // dB, clamped at runtime to [VolumeMin, +6]
+	VolumeMin       float64     // dB floor, range [-90, 0]; default -50
+	VisVolumeLinked bool        // when true, visualizer bar height follows volume; default true
+	EQ              [10]float64 // per-band gain in dB, range [-12, +12]
+	EQPreset        string      // preset name, or "" for custom
+	Repeat          string      // "off", "all", or "one"
+	Shuffle         bool
+	Mono            bool
+	Speed           float64 // playback speed ratio: 0.25–2.0 (default 1.0)
+	AutoPlay        bool    // start playback automatically on launch (radio streams, CLI tracks)
+	SeekStepLarge   int     // seconds for Shift+Left/Right seek jumps
+	Provider        string  // default provider key, a value that --provider accepts (default "cliamp")
+	Theme           string  // theme name, or "" for ANSI default
+	Visualizer      string  // visualizer mode name, or "" for default (Bars)
+	VisRows         int     // visualizer height in rows at the full layout tier, or 0 for the built-in default
+	SampleRate      int     // output sample rate: 22050, 44100, 48000, 96000, 192000
+	BufferMs        int     // speaker buffer in milliseconds (50-5000)
+	ResampleQuality int     // beep resample quality factor (1–4)
+	BitDepth        int     // PCM bit depth for FFmpeg output: 16 or 32
+
+	BitPerfect       bool   // follow each track's native sample rate, no resampling (Linux/ALSA only)
+	BitPerfectDevice string // ALSA device for bit-perfect output, e.g. "hw:CARD=E30,DEV=0" (empty = system default)
+
 	Simplified       bool                         // simplified playback view: track summary and time strip
 	HideHelpBar      bool                         // hide the key-binding hint bar above the status line
 	HideSettingsPane bool                         // close the settings pane beside the playlist
@@ -1121,6 +1125,14 @@ func (c *Config) setTopLevel(key, val string) {
 		if v, ok := parseInt(val); ok {
 			c.BitDepth = v
 		}
+	case "bitperfect":
+		// ParseBool also accepts True/TRUE/1 and a quoted "true". An unparseable
+		// value leaves the default (false).
+		if v, err := strconv.ParseBool(parseString(val)); err == nil {
+			c.BitPerfect = v
+		}
+	case "bitperfect_device":
+		c.BitPerfectDevice = parseString(val)
 	case "speed":
 		if v, ok := parseFloat(val); ok {
 			c.Speed = v
